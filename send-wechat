@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# send-wechat - Send a message to WeChat at a specified time
+# Usage: send-wechat -t now|<datetime> -m "message"
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APPLESCRIPT="$SCRIPT_DIR/lib/send-message.applescript"
+
+usage() {
+    cat <<'EOF'
+Usage: send-wechat -c <contact> -t <time> -m <message>
+
+Options:
+  -c <contact>   Contact or group name to send to (searches WeChat contacts)
+                 If omitted, sends to the currently open conversation
+  -t <time>      When to send. Use "now" for immediate, or a date/time string
+                 e.g. "2025-03-22 14:30:00", "14:30", "2025-03-22T14:30"
+  -m <message>   The message text to send
+  -h             Show this help
+
+Examples:
+  send-wechat -c "John" -t now -m "Hello!"
+  send-wechat -c "Family Group" -t "14:30" -m "Meeting reminder"
+  send-wechat -t now -m "Quick reply to current chat"
+
+Prerequisites:
+  - WeChat must be running and logged in
+  - Terminal must have Accessibility permissions
+    (System Settings > Privacy & Security > Accessibility)
+EOF
+    exit 0
+}
+
+die() {
+    echo "Error: $1" >&2
+    exit 1
+}
+
+# --- Parse arguments ---
+TIME_ARG=""
+MESSAGE=""
+CONTACT="__CURRENT__"
+
+while getopts ":c:t:m:h" opt; do
+    case $opt in
+        c) CONTACT="$OPTARG" ;;
+        t) TIME_ARG="$OPTARG" ;;
+        m) MESSAGE="$OPTARG" ;;
+        h) usage ;;
+        :) die "Option -$OPTARG requires an argument" ;;
+        \?) die "Unknown option -$OPTARG. Use -h for help." ;;
+    esac
+done
+
+[[ -z "$TIME_ARG" ]] && die "Missing required option -t. Use -h for help."
+[[ -z "$MESSAGE" ]] && die "Missing required option -m. Use -h for help."
+[[ ! -f "$APPLESCRIPT" ]] && die "AppleScript not found at $APPLESCRIPT"
+
+# --- Check WeChat is running ---
+if ! pgrep -x "WeChat" > /dev/null 2>&1; then
+    die "WeChat is not running. Please launch WeChat and open a conversation first."
+fi
+
+# --- Send function ---
+do_send() {
+    if [[ "$CONTACT" == "__CURRENT__" ]]; then
+        echo "Sending message to current conversation..."
+    else
+        echo "Sending message to '$CONTACT'..."
+    fi
+    osascript "$APPLESCRIPT" "$CONTACT" "$MESSAGE"
+    echo "Message sent."
+}
+
+# --- Schedule or send now ---
+if [[ "$TIME_ARG" == "now" ]]; then
+    do_send
+else
+    # Parse the target time
+    # Try common formats with BSD date (macOS)
+    TARGET_EPOCH=""
+
+    # Try ISO-like: "2025-03-22 14:30:00" or "2025-03-22T14:30:00"
+    normalized="${TIME_ARG//T/ }"
+
+    # Try full datetime first
+    if TARGET_EPOCH=$(date -j -f "%Y-%m-%d %H:%M:%S" "$normalized" "+%s" 2>/dev/null); then
+        :
+    elif TARGET_EPOCH=$(date -j -f "%Y-%m-%d %H:%M" "$normalized" "+%s" 2>/dev/null); then
+        :
+    elif TARGET_EPOCH=$(date -j -f "%H:%M:%S" "$TIME_ARG" "+%s" 2>/dev/null); then
+        :
+    elif TARGET_EPOCH=$(date -j -f "%H:%M" "$TIME_ARG" "+%s" 2>/dev/null); then
+        :
+    else
+        die "Could not parse time: '$TIME_ARG'. Use formats like '14:30', '2025-03-22 14:30:00', etc."
+    fi
+
+    NOW_EPOCH=$(date "+%s")
+    DELTA=$((TARGET_EPOCH - NOW_EPOCH))
+
+    if [[ $DELTA -le 0 ]]; then
+        die "Target time '$TIME_ARG' is in the past (${DELTA}s ago)."
+    fi
+
+    echo "Scheduled to send in ${DELTA}s (at $TIME_ARG)."
+    echo "Waiting... (Ctrl+C to cancel)"
+    sleep "$DELTA"
+    do_send
+fi
